@@ -1,6 +1,6 @@
 [package]
 name = "wkbp"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
@@ -12,3 +12,6 @@ scraper = "0.25.0"
 anyhow = "1.0"
 dirs = "5"
 toml = "0.8"
+clap = { version = "4", features = ["derive"] }
+tray-icon = "0.19"
+winit = "0.30"

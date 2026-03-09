@@ -1,0 +1,204 @@
+--- PROJECT STRUCTURE ---
+.
+├── Cargo.lock
+├── Cargo.toml
+├── codebase.txt
+├── gen_ai_context.sh
+├── LICENSE
+├── README.md
+└── src
+    ├── api
+    │   ├── bunpro.rs
+    │   ├── mod.rs
+    │   └── wanikani.rs
+    ├── cache.rs
+    ├── config.rs
+    ├── main.rs
+    └── tray.rs
+
+3 directories, 13 files
+
+--- FILE CONTENTS ---
+--- FILE: Cargo.toml ---
+[package]
+name = "wkbp"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+reqwest = { version = "0.13", features = ["json", "form", "cookies"] }
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+scraper = "0.25.0"
+anyhow = "1.0"
+dirs = "5"
+toml = "0.8"
+clap = { version = "4", features = ["derive"] }
+tray-icon = "0.19"
+winit = "0.30"
+
+
+--- FILE: README.md ---
+# WKBP
+A simple CLI tool to get the remaining WaniKani and Bunpro reviews.
+
+## Overview
+
+WKBP fetches your pending review counts from both [WaniKani](https://www.wanikani.com) and [Bunpro](https://www.bunpro.jp) and displays them in your terminal.
+
+```
+WaniKani  │ 42 Reviews Ready
+Bunpro    │ 17 Grammar · 8 Vocab
+```
+
+Both services are queried concurrently so the result is near-instant.
+
+## Installation
+
+### Prerequisites
+
+### Build from source
+
+```bash
+git clone https://codeberg.org/klann/wkbp.git
+cd wkbp
+cargo build --release
+```
+
+The binary will be at `./target/release/wkbp`.
+
+## Configuration
+
+On first run, WKBP will create a config file at `~/.config/wkbp/config.toml` and exit:
+
+```
+Config created at ~/.config/wkbp/config.toml — please fill it in.
+```
+
+Open the file and fill in your credentials:
+
+```toml
+wanikani_api_key = "your-wanikani-api-key"
+bunpro_email = "your-bunpro-email"
+bunpro_password = "your-bunpro-password"
+```
+
+**WaniKani API key** — generate one at [wanikani.com/settings/personal_access_tokens](https://www.wanikani.com/settings/personal_access_tokens). Read-only permissions are sufficient.
+
+**Bunpro credentials** — your regular login email and password. WKBP logs in on your behalf to obtain a session token, which is used for all subsequent requests.
+
+> **Note:** Bunpro does not currently offer a stable public API. WKBP authenticates via the same frontend API their web app uses. This means it may break if Bunpro changes their login flow.
+
+## Usage
+
+```bash
+wkbp
+```
+
+That's it. Run it whenever you want a quick summary of your pending reviews.
+
+## How it works
+
+**WaniKani** has a well-documented public API. WKBP calls the `/v2/assignments` endpoint with your API key to get the count of items immediately available for review.
+
+**Bunpro** does not have a stable public API. WKBP works around this by:
+
+1. Fetching the Bunpro login page and scraping the Rails CSRF token
+2. Submitting your credentials via a form POST to obtain a session
+3. Extracting the `frontend_api_token` cookie from the response
+4. Using that token to call Bunpro's internal frontend API
+
+The two review fetches run concurrently via `tokio::try_join!` so there's no added latency from querying two services.
+
+## Caveats
+
+- **Bunpro session token** — the `frontend_api_token` expires after 6 hours. WKBP re-authenticates automatically for you, so this is handled transparently.
+- **Credentials at rest** — your Bunpro password is stored in plaintext in `~/.config/wkbp/config.toml`.
+
+## License
+
+This project uses a `GPL-3.0-or-later` license.
+For more information see `LICENSE`.
+
+
+--- FILE: src/main.rs ---
+mod api;
+mod cache;
+mod config;
+mod tray;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(name = "wkbp", about = "WaniKani + BunPro review tracker")]
+struct WKBPCLI {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Print review counts and exit (default)
+    Fetch,
+    /// Run as a background tray app (macOS only)
+    Tray,
+}
+
+async fn run_cli(config: &config::Config) -> Result<()> {
+    let client = reqwest::Client::builder()
+        .cookie_store(true)
+        // We don't want any redirects so that we can intercept 302 FOUND responses
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+
+    let bunpro_token = match cache::load_token() {
+        Some(cached) => {
+            println!("Using cached token");
+            cached
+        }
+        None => {
+            println!("No cache found, logging in...");
+            let fresh = api::bunpro::get_bunpro_token(
+                &client,
+                &config.bunpro_email,
+                &config.bunpro_password,
+            )
+            .await?;
+            cache::save_token(&fresh, 4 * 3600); // cache for 4 hours
+            fresh
+        }
+    };
+
+    let (bp, wk) = tokio::join!(
+        api::bunpro::get_bunpro_reviews(bunpro_token),
+        api::wanikani::get_wanikani_reviews(&config.wanikani_api_key)
+    );
+
+    let wk_data = wk.unwrap_or_default();
+    let bp_data = bp.unwrap_or_default();
+
+    println!(
+        "漢: {} | 文: {}",
+        wk_data.total_count,
+        bp_data.total_due_grammar + bp_data.total_due_vocab
+    );
+
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = WKBPCLI::parse();
+    let config = config::load_toml_config()?;
+
+    match cli.command.unwrap_or(Command::Fetch) {
+        Command::Fetch => run_cli(&config).await?,
+        Command::Tray => tray::run_tray(config),
+    }
+
+    Ok(())
+}
+
+
